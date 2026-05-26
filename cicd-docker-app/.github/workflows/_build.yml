@@ -1,0 +1,42 @@
+name: _build (reusable)
+
+# This workflow is not triggered directly.
+# It is called by ci.yml and deploy.yml via workflow_call.
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        type: string
+        default: "22"
+    outputs:
+      image-tag:
+        description: The git SHA used to tag the Docker image
+        value: ${{ jobs.build.outputs.image-tag }}
+
+jobs:
+  build:
+    name: Install & Test
+    runs-on: ubuntu-latest
+
+    outputs:
+      image-tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+
+      - name: Install dependencies (including devDeps for tests)
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      # Expose the short git SHA so the caller can use it as the image tag
+      - name: Set image tag
+        id: meta
+        run: echo "tag=${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"

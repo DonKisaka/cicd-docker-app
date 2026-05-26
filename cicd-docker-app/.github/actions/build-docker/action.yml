@@ -1,0 +1,43 @@
+name: Build & Push Docker Image to ECR
+description: Logs into ECR, builds the Docker image, tags it, and pushes it.
+
+inputs:
+  aws-region:
+    description: AWS region where ECR lives
+    required: true
+  ecr-repository:
+    description: Name of the ECR repository (not the full URI)
+    required: true
+  image-tag:
+    description: Tag to apply to the image (e.g. the git SHA)
+    required: true
+
+outputs:
+  image-uri:
+    description: Full ECR image URI (used by the deploy job)
+    value: ${{ steps.build.outputs.image-uri }}
+
+runs:
+  using: composite
+  steps:
+    # 1. Log in to Amazon ECR
+    - name: Log in to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    # 2. Build, tag, and push the image
+    - name: Build, tag, and push image
+      id: build
+      shell: bash
+      env:
+        REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        REPOSITORY: ${{ inputs.ecr-repository }}
+        IMAGE_TAG: ${{ inputs.image-tag }}
+      run: |
+        IMAGE_URI="$REGISTRY/$REPOSITORY:$IMAGE_TAG"
+        docker build \
+          --build-arg APP_VERSION=$IMAGE_TAG \
+          -t "$IMAGE_URI" \
+          .
+        docker push "$IMAGE_URI"
+        echo "image-uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,115 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # allow manual trigger from the GitHub UI
+
+# Queue deploys — never cancel a running production deploy
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1          # ← change to your region
+  ECR_REPOSITORY: cicd-docker-app # ← change to your ECR repo name
+  EC2_HOST: ${{ secrets.EC2_HOST }} # set this secret in GitHub → Settings → Secrets
+  EC2_USER: ec2-user              # default for Amazon Linux 2; use 'ubuntu' for Ubuntu AMIs
+
+jobs:
+  # ── 1. Build & Test ────────────────────────────────────────────────────────
+  build:
+    name: Build & Test
+    uses: ./.github/workflows/_build.yml
+
+  # ── 2. Push image to ECR ───────────────────────────────────────────────────
+  push:
+    name: Push to ECR
+    runs-on: ubuntu-latest
+    needs: build
+
+    outputs:
+      image-uri: ${{ steps.push.outputs.image-uri }}
+
+    permissions:
+      id-token: write # required for OIDC
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Authenticate to AWS using OIDC — no long-lived keys needed
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Use the composite action we wrote
+      - name: Build & push Docker image
+        id: push
+        uses: ./.github/actions/build-docker
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          ecr-repository: ${{ env.ECR_REPOSITORY }}
+          image-tag: ${{ needs.build.outputs.image-tag }}
+
+  # ── 3. Deploy to EC2 ───────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+    needs: push
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Get the ECR login password and pass it to the EC2 instance via SSH
+      # so it can pull the new image without storing AWS keys on the server.
+      - name: Deploy via SSH
+        env:
+          IMAGE_URI: ${{ needs.push.outputs.image-uri }}
+          SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          # Write the SSH key to a temp file
+          echo "$SSH_PRIVATE_KEY" > /tmp/deploy_key.pem
+          chmod 600 /tmp/deploy_key.pem
+
+          # Get a short-lived ECR password to pass to the server
+          ECR_PASSWORD=$(aws ecr get-login-password --region $AWS_REGION)
+          ECR_REGISTRY=$(echo "$IMAGE_URI" | cut -d'/' -f1)
+
+          ssh -i /tmp/deploy_key.pem \
+              -o StrictHostKeyChecking=no \
+              ${{ env.EC2_USER }}@${{ env.EC2_HOST }} \
+              "
+                # Log in to ECR on the server
+                echo '$ECR_PASSWORD' | docker login --username AWS --password-stdin $ECR_REGISTRY
+
+                # Pull the new image
+                docker pull $IMAGE_URI
+
+                # Stop and remove any existing container
+                docker stop app 2>/dev/null || true
+                docker rm   app 2>/dev/null || true
+
+                # Run the new container
+                docker run -d \
+                  --name app \
+                  --restart unless-stopped \
+                  -p 80:3000 \
+                  -e APP_VERSION='${{ needs.build.outputs.image-tag }}' \
+                  $IMAGE_URI
+
+                # Clean up dangling images to save disk space
+                docker image prune -f
+              "
+
+          rm -f /tmp/deploy_key.pem
